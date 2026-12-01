@@ -52,35 +52,81 @@ DEFAULT_CATEGORIES = [
     OTHER,
 ]
 
-# «Расход - цемент М500 - 12 500», «расход: доски, 3,5 тыс», «Расход — гвозди — 800 руб»
-EXP_RE = re.compile(
-    r"^\s*расход\w*\s*[-–—:]?\s*(?P<name>.+?)"
-    r"(?:\s*[-–—:,]\s*|\s+)(?:сумма\s*[-–—:]?\s*)?"
-    r"(?P<amt>\d[\d  ]*(?:[.,]\d+)?)\s*"
-    r"(?P<mul>тыс\.?|т\.|к|k|млн\.?)?\s*"
-    r"(?:₽|р\.?|руб\w*\.?|rub)?\s*$",
-    re.I | re.S)
+# Сумма: «12 500», «12500 руб», «3,5 тыс», «45к», «1,2 млн»
+AMT = (r"(?P<amt>\d[\d  ]*(?:[.,]\d+)?)\s*"
+       r"(?P<mul>тыс\.?|т\.|к|k|млн\.?)?\s*"
+       r"(?:₽|р\.?|руб\w*\.?|rub)?")
+# сумма в конце: «цемент М500 - 12 500», «доски, 3,5 тыс», «кран сумма 15000р».
+# Перед числом — пробел или « - »/«:»/«,»; «ПАГ-16» суммой не считается.
+END_RE = re.compile(
+    r"^(?P<name>.+?)(?:\s*[-–—]\s+|\s+[-–—]?\s*|\s*[:,]\s*)(?:сумма\s*[-–—:]?\s*)?"
+    + AMT + r"\s*$", re.I | re.S)
+# сумма в начале: «501500 Оплата услуг прораба», «30 000 - блоки ФБС»
+START_RE = re.compile(
+    r"^(?:сумма\s*)?" + AMT + r"(?:\s*[-–—:,]\s*|\s+)(?P<name>\D.*?)\s*$", re.I | re.S)
+PREFIX_RE = re.compile(r"^\s*расход\w*\s*[-–—:]?\s*", re.I)
+BULLET_RE = re.compile(r"^\s*(?:[-–—•*·]+|\d{1,3}[.)])\s+")
 
 
-def parse_expense(text):
-    """Возвращает (name, amount) или None."""
-    m = EXP_RE.match(text or "")
-    if not m:
-        return None
-    name = m.group("name").strip(" -–—:,.")
+def _amount(m):
     raw = re.sub(r"[  ]", "", m.group("amt")).replace(",", ".")
     try:
         amount = float(raw)
     except ValueError:
-        return None
+        return 0
     mul = (m.group("mul") or "").lower()
     if mul.startswith("млн"):
         amount *= 1_000_000
     elif mul:
         amount *= 1000
-    if not name or amount <= 0:
+    return round(amount, 2)
+
+
+def parse_line(line):
+    """Одна строка расхода (без слова «Расход») → (name, amount) или None.
+    Сумма может стоять в начале или в конце строки."""
+    line = (line or "").strip()
+    found = []
+    for rx in (END_RE, START_RE):
+        m = rx.match(line)
+        if m:
+            name = m.group("name").strip(" -–—:,.;")
+            amount = _amount(m)
+            if name and amount > 0:
+                found.append((name[:300], amount))
+    if not found:
         return None
-    return name[:300], round(amount, 2)
+    # подошли оба варианта («2 мешка цемента 500», «3072000 плиты ПАГ 16») —
+    # суммой считаем большее число
+    return max(found, key=lambda x: x[1])
+
+
+def parse_expenses(text):
+    """Сообщение «Расход …» → (список (name, amount), список нераспознанных строк).
+    Одна строка: «Расход - цемент - 12 500». Пачка: первая строка «Расход»,
+    дальше по строке на расход."""
+    text = (text or "").strip()
+    m = PREFIX_RE.match(text)
+    if not m:
+        return [], []
+    body = text[m.end():]
+    items, bad = [], []
+    for ln in body.splitlines():
+        ln = BULLET_RE.sub("", ln).strip()
+        if not ln:
+            continue
+        r = parse_line(ln)
+        if r:
+            items.append(r)
+        else:
+            bad.append(ln)
+    return items, bad
+
+
+def parse_expense(text):
+    """Совместимость: один расход или None."""
+    items, bad = parse_expenses(text)
+    return items[0] if len(items) == 1 and not bad else None
 
 
 def fmt_money(x):
@@ -157,55 +203,81 @@ def register(ctx):
 
     # ---------- ИИ: категория ----------
 
-    def classify(name, amount):
+    def classify_many(pairs):
+        """[(name, amount)] → [(category, why)] одним запросом (пачками по 40)."""
         cats = load_config()["categories"]
+        fallback = OTHER if OTHER in cats else cats[-1]
         client, model = ctx.get("client"), ctx.get("model")
         if client is None or not model:
-            return OTHER if OTHER in cats else cats[-1], "ИИ недоступен"
+            return [(fallback, "ИИ недоступен")] * len(pairs)
         examples = [x for x in load()["items"] if x.get("cat_manual")][-60:]
         ex_txt = "\n".join(f"- {x['name']} → {x['category']}" for x in examples)
-        prompt = (
-            "Идёт строительство склада. В рабочий чат прислали расход. Отнеси его "
-            "к ОДНОЙ категории строго из списка (написание как в списке).\n\n"
-            "Категории:\n" + "\n".join(f"- {c}" for c in cats) +
-            (f"\n\nКак владелец уже распределял похожие расходы (следуй этому):\n{ex_txt}"
-             if ex_txt else "") +
-            f"\n\nРасход: «{name}», сумма {fmt_money(amount)}.\n"
-            "Ответь ТОЛЬКО JSON: {\"category\": \"...\", \"why\": \"кратко по-русски\"}")
-        try:
-            msg = client.messages.create(
-                model=model, max_tokens=300,
-                messages=[{"role": "user", "content": prompt}])
-            if ctx.get("add_cost"):
-                ctx["add_cost"](msg)
-            txt = (ctx["extract_text"](msg) if ctx.get("extract_text")
-                   else "".join(getattr(x, "text", "") for x in msg.content))
-            m = re.search(r"\{.*\}", txt or "", re.S)
-            res = json.loads(m.group(0)) if m else {}
-        except Exception as e:
-            warn(f"classify: {e}")
-            return OTHER if OTHER in cats else cats[-1], f"ошибка ИИ: {e}"
-        cat = str(res.get("category") or "").strip()
         low = {c.lower(): c for c in cats}
-        cat = low.get(cat.lower()) or (OTHER if OTHER in cats else cats[-1])
-        return cat, str(res.get("why") or "")[:300]
+        out = []
+        for k in range(0, len(pairs), 40):
+            part = pairs[k:k + 40]
+            lst = "\n".join(f"{i}. «{n}», сумма {fmt_money(a)}"
+                            for i, (n, a) in enumerate(part))
+            prompt = (
+                "Идёт строительство склада. В рабочий чат прислали расходы. Отнеси "
+                "КАЖДЫЙ к ОДНОЙ категории строго из списка (написание как в списке).\n\n"
+                "Категории:\n" + "\n".join(f"- {c}" for c in cats) +
+                (f"\n\nКак владелец уже распределял похожие расходы (следуй этому):\n{ex_txt}"
+                 if ex_txt else "") +
+                f"\n\nРасходы:\n{lst}\n\n"
+                "Ответь ТОЛЬКО JSON-массивом, по элементу на расход: "
+                "[{\"i\": номер, \"category\": \"...\", \"why\": \"кратко по-русски\"}]")
+            res = {}
+            try:
+                msg = client.messages.create(
+                    model=model, max_tokens=200 + 120 * len(part),
+                    messages=[{"role": "user", "content": prompt}])
+                if ctx.get("add_cost"):
+                    ctx["add_cost"](msg)
+                txt = (ctx["extract_text"](msg) if ctx.get("extract_text")
+                       else "".join(getattr(x, "text", "") for x in msg.content))
+                m = re.search(r"\[.*\]", txt or "", re.S)
+                for r in (json.loads(m.group(0)) if m else []):
+                    try:
+                        res[int(r.get("i"))] = r
+                    except (TypeError, ValueError, AttributeError):
+                        pass
+                err = ""
+            except Exception as e:
+                warn(f"classify: {e}")
+                err = f"ошибка ИИ: {e}"
+            for i in range(len(part)):
+                r = res.get(i) or {}
+                cat = low.get(str(r.get("category") or "").strip().lower()) or fallback
+                out.append((cat, str(r.get("why") or err)[:300]))
+        return out
 
-    def add_expense(name, amount, by, chat, src, date=None):
-        cat, why = classify(name, amount)
+    def classify(name, amount):
+        return classify_many([(name, amount)])[0]
+
+    def add_expenses(pairs, by, chat, src, date=None):
+        cats = classify_many(pairs)
+        now = now_msk()
+        added = []
         with lock:
             store = load()
-            store["seq"] += 1
-            item = {
-                "id": store["seq"],
-                "date": date or now_msk().strftime("%d.%m.%Y"),
-                "name": name, "amount": amount, "category": cat,
-                "cat_manual": False, "ai_why": why,
-                "by": by, "chat": chat,
-                "at": now_msk().strftime("%d.%m.%Y %H:%M"), "src": src[:1000],
-            }
-            store["items"].append(item)
+            for (name, amount), (cat, why) in zip(pairs, cats):
+                store["seq"] += 1
+                item = {
+                    "id": store["seq"],
+                    "date": date or now.strftime("%d.%m.%Y"),
+                    "name": name, "amount": amount, "category": cat,
+                    "cat_manual": False, "ai_why": why,
+                    "by": by, "chat": chat,
+                    "at": now.strftime("%d.%m.%Y %H:%M"), "src": src[:1000],
+                }
+                store["items"].append(item)
+                added.append(item)
             write_json(DATA_PATH, store)
-        return item
+        return added
+
+    def add_expense(name, amount, by, chat, src, date=None):
+        return add_expenses([(name, amount)], by, chat, src, date)[0]
 
     def totals_text():
         items = load()["items"]
@@ -247,6 +319,8 @@ def register(ctx):
             "Например: Расход - цемент М500 20 мешков - 12 500\n\n"
             "Я сам определю категорию и запишу расход в базу с сегодняшней датой.\n"
             "Сумму можно писать «12500», «12 500 руб», «3,5 тыс».\n"
+            "Можно пачкой: первая строка «Расход», дальше по строке на расход "
+            "(сумма в начале или в конце строки).\n"
             "/total — итоги по категориям.")
 
     def handle_update(token, msg):
@@ -287,25 +361,45 @@ def register(ctx):
             return
         if not re.match(r"^\s*расход", text, re.I):
             return  # обычная болтовня в чате стройки — не наше
-        parsed = parse_expense(text)
-        if not parsed:
+        pairs, bad = parse_expenses(text)
+        if not pairs:
             reply(token, chat_id, msg,
                   "Не понял расход 🤔 Напишите так:\nРасход - наименование - сумма\n"
-                  "Например: Расход - доска 50×150, 2 куба - 38 000")
+                  "Например: Расход - доска 50×150, 2 куба - 38 000\n\n"
+                  "Или пачкой: первая строка «Расход», дальше по строке на расход:\n"
+                  "Расход\n501500 Оплата услуг прораба\nБытовка 44000")
             return
-        name, amount = parsed
         who = (frm.get("first_name", "") + " " + frm.get("last_name", "")).strip()
         by = who or (f"@{frm.get('username')}" if frm.get("username") else str(uid))
         chat_title = chat.get("title") or chat.get("first_name") or str(chat_id)
         try:
-            item = add_expense(name, amount, by, chat_title, text)
+            added = add_expenses(pairs, by, chat_title, text)
         except Exception as e:
             reply(token, chat_id, msg, f"Ошибка записи: {e}")
             return
-        reply(token, chat_id, msg,
-              f"✅ Записал расход №{item['id']}\n"
-              f"{item['date']} · {item['name']} · {fmt_money(item['amount'])}\n"
-              f"Категория: {item['category']}")
+        reply(token, chat_id, msg, added_text(added, bad))
+
+    def added_text(added, bad):
+        if len(added) == 1 and not bad:
+            it = added[0]
+            return (f"✅ Записал расход №{it['id']}\n"
+                    f"{it['date']} · {it['name']} · {fmt_money(it['amount'])}\n"
+                    f"Категория: {it['category']}")
+        lines = [f"✅ Записал расходов: {len(added)} на "
+                 f"{fmt_money(sum(x['amount'] for x in added))} ({added[0]['date']})", ""]
+        for it in added:
+            lines.append(f"№{it['id']} {it['name']} — {fmt_money(it['amount'])} → {it['category']}")
+        if bad:
+            lines += ["", "⚠ Не понял строки (не записаны, нужна сумма):"]
+            lines += [f"• {b}" for b in bad]
+        out, total = [], 0
+        for ln in lines:  # лимит Telegram 4096 символов
+            if total + len(ln) > 3900:
+                out.append("… остальное — в разделе «Прорабчик» на сайте.")
+                break
+            out.append(ln)
+            total += len(ln) + 1
+        return "\n".join(out)
 
     def poller():
         while True:
