@@ -279,22 +279,35 @@ def register(ctx):
     def add_expense(name, amount, by, chat, src, date=None):
         return add_expenses([(name, amount)], by, chat, src, date)[0]
 
+    MONTHS = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль",
+              "август", "сентябрь", "октябрь", "ноябрь", "декабрь"]
+
     def totals_text():
+        """/total: всё за текущий год — по категориям и по месяцам."""
         items = load()["items"]
-        if not items:
-            return "Расходов пока нет."
-        month = now_msk().strftime(".%m.%Y")
-        by_cat, by_cat_m = {}, {}
-        for x in items:
+        year = now_msk().strftime("%Y")
+        yi = [x for x in items if str(x.get("date", "")).endswith("." + year)]
+        if not yi:
+            return f"За {year} год расходов пока нет."
+        by_cat, by_month = {}, {}
+        for x in yi:
             by_cat[x["category"]] = by_cat.get(x["category"], 0) + x["amount"]
-            if str(x.get("date", "")).endswith(month):
-                by_cat_m[x["category"]] = by_cat_m.get(x["category"], 0) + x["amount"]
-        lines = ["📊 Расходы на стройку склада, всего: " +
-                 fmt_money(sum(by_cat.values()))]
-        for c, s in sorted(by_cat.items(), key=lambda kv: -kv[1]):
-            lines.append(f"• {c}: {fmt_money(s)}")
-        lines.append("")
-        lines.append("В этом месяце: " + fmt_money(sum(by_cat_m.values())))
+            mm = str(x["date"])[3:5]
+            by_month[mm] = by_month.get(mm, 0) + x["amount"]
+        lines = [f"📊 Расходы на стройку склада за {year} год: "
+                 f"{fmt_money(sum(by_cat.values()))} (записей: {len(yi)})", "",
+                 "По категориям:"]
+        for c, v in sorted(by_cat.items(), key=lambda kv: -kv[1]):
+            lines.append(f"• {c}: {fmt_money(v)}")
+        lines += ["", "По месяцам:"]
+        for mm in sorted(by_month):
+            try:
+                name = MONTHS[int(mm) - 1]
+            except (ValueError, IndexError):
+                name = mm
+            lines.append(f"• {name}: {fmt_money(by_month[mm])}")
+        if len(yi) < len(items):
+            lines += ["", "За всё время: " + fmt_money(sum(x["amount"] for x in items))]
         return "\n".join(lines)
 
     # ---------- Telegram (long-polling на urllib) ----------
@@ -321,7 +334,7 @@ def register(ctx):
             "Сумму можно писать «12500», «12 500 руб», «3,5 тыс».\n"
             "Можно пачкой: первая строка «Расход», дальше по строке на расход "
             "(сумма в начале или в конце строки).\n"
-            "/total — итоги по категориям.")
+            "/total — итоги за год по категориям и месяцам.")
 
     def handle_update(token, msg):
         if not msg:
